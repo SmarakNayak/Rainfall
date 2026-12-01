@@ -12,19 +12,20 @@ Settled protocol decisions for `meshchain` and Rainfall. Open proposals and unre
 
 ## Keys, Signatures, and Revocation
 
-- **Typed keys.** Public keys carry a `u8` `KeyType` tag (`0 = Ed25519`; `0xFF` reserved).
-- **Strict canonical Ed25519.** Public key decoding rejects non-canonical field encodings, small-order points, and points with a torsion component, so cofactored and cofactorless verifiers cannot disagree and each private key has one valid public key encoding.
+- **Typed keys and signatures.** Public keys and signatures carry a `u8` `KeyType` tag (`0 = Ed25519`; `0xFF` reserved) so wire decoding stays stateless across key algorithms. Each signed action also carries the ordinal `key_index` of the signing key on that chain (`0` for the genesis key, incrementing with each `AddKey`), giving single-lookup $O(1)$ verification with no cap on active keys.
+- **Strict canonical Ed25519.** Public key decoding rejects non-canonical field encodings, small-order points, and points with a torsion component, and signature verification uses strict checks (`verify_strict`, rejecting small-order `R` points and non-canonical `S` scalars), so different Ed25519 implementations cannot disagree on key or signature validity.
 - **Authorised keys.** At any point in the chain, the authorised keys are the genesis key plus every valid `AddKey` minus every valid `RemoveKey` up to that action.
-- **Forking off the last good action.** When a key `K` is compromised, the owner publishes `RemoveKey(K)` with `parent` set to the last valid action *before* `K`'s rogue actions. When competing branches exist under the same `genesis_id`, observers resolve which branch is genuine via their social neighbourhood.
+- **Forking off the last good action.** When a key `K` is compromised, the owner publishes `RemoveKey(K)` with `parent` set to the last valid action *before* `K`'s rogue actions. When competing branches exist under the same `genesis_id`, observers resolve which branch is genuine via their social neighbourhood—evaluating that person's neighbourhood strictly at the fork's common ancestor so neither branch can add or remove connections after the fork to influence resolution.
 - **Signing the action ID.** Signatures cover the action's ID rather than raw inline body bytes, so a non-critical action's body can be replaced with its hash (**stubbed**) without changing the action's ID or invalidating its signature.
+- **Domain-separated signing.** Signing never operates on raw caller-supplied bytes: every signing path hashes its input via `blake3::derive_key` under a fixed compile-time scope (a closed enum in code, never taken from wire input), and chain signing takes a structured `Action` rather than a precomputed hash. Reusing an authorised key across subsystems (such as relay authentication) therefore cannot be exploited to sign a rogue chain action.
 
 ## Framing, Payloads, and Versioning
 
 - **Borsh-compatible wire encoding.** Wire formats match Borsh's byte layout (`u8` tags, `u32` little-endian lengths, fixed-size arrays without length prefixes), implemented by hand with explicit bounds and canonicality checks.
 - **Action version (`u8`).** Covers the frame layout and cryptographic suite (`0` is the only supported version; `0xFF` is reserved). Because all bytes after the version byte belong to that version, a client must stop decoding immediately upon seeing an unknown action version.
-- **Payload kinds (`u8`).** Identify the payload schema. Kind numbers are never reused and do not have versions; changing a body's byte layout requires assigning a new kind.
-- **Criticality.** Every action is either **critical** (affects trust state / authorised keys) or **non-critical** (application content such as posts; never affects trust state).
-- **Stubs.** A non-critical action's body may be replaced by a stub (retaining its body hash so the action ID and signatures still verify) for post deletion and chain pruning. Critical actions may never be stubbed.
+- **Three-variant `Payload` (`Critical`, `NonCritical`, `Stub`).** An action's payload is a 3-variant enum: `Critical { kind: u8, body: Vec<u8> }` (`0`), `NonCritical { kind: u8, body: Vec<u8> }` (`1`), or `Stub([u8; 32])` (`2`). Critical actions affect trust state (`authorised_keys`); non-critical actions carry application content and never affect trust state.
+- **Payload kinds (`u8`).** Critical and non-critical variants have separate `u8` kind namespaces (`0..=254`; `0xFF` reserved). Kind numbers are never reused and do not have versions; changing a body's byte layout requires assigning a new kind.
+- **Stubs.** A `NonCritical` payload may be replaced by `Stub(blake3(kind || body))` for post deletion and chain pruning: because `NonCritical` and `Stub` both feed that same 32-byte hash into the action ID, stubbing preserves the action ID and signature without revealing which non-critical kind was deleted. Critical actions have no stub variant and may never be stubbed.
 
 ## Version Compatibility
 
