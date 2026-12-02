@@ -74,6 +74,98 @@ impl Action {
     }
 }
 
+/// The payload of an [`Action`], split by whether it affects trust state.
+///
+/// Criticality is modeled as a 3-variant enum rather than a bit/flag so invalid
+/// states (like a critical stub, or a stub carrying a `kind`/`body`) are
+/// unrepresentable, callers must exhaustively match the opposite compatibility
+/// rules, and the wire format maps 1-to-1 to a Borsh `u8` tag without stealing
+/// a bit from the `u8` kind namespaces.
+pub enum Payload {
+    /// Changes trust state (`authorised_keys`, e.g. adding or revoking keys).
+    /// Never stubbed; unknown kinds halt chain advancement because the client
+    /// can no longer verify later signatures, and malformed bodies are rejected.
+    Critical { kind: u8, body: Vec<u8> },
+    /// Application content (posts, profile updates) that never affects trust
+    /// state. Unknown kinds are skipped so older clients keep reading, and
+    /// malformed bodies are replaced with a [`Payload::Stub`].
+    NonCritical { kind: u8, body: Vec<u8> },
+    /// Hash commitment (`blake3(kind || body)`) replacing a pruned, deleted, or
+    /// malformed [`Payload::NonCritical`] without changing the action's ID or
+    /// invalidating its signature.
+    Stub([u8; 32]),
+}
+
+impl Payload {
+    const TAG_CRITICAL: u8 = 0;
+    const TAG_NON_CRITICAL: u8 = 1;
+    const TAG_STUB: u8 = 2;
+
+    fn tag(&self) -> u8 {
+        match self {
+            Payload::Critical { .. } => Self::TAG_CRITICAL,
+            Payload::NonCritical { .. } => Self::TAG_NON_CRITICAL,
+            Payload::Stub(_) => Self::TAG_STUB,
+        }
+    }
+
+    pub fn encode(&self, out: &mut Vec<u8>) -> Result<(), EncodeError> {
+        match self {
+            Payload::Critical { kind, body } | Payload::NonCritical { kind, body } => {
+                if *kind == 0xFF {
+                    return Err(EncodeError::Unsupported);
+                }
+                let len = u32::try_from(body.len()).map_err(|_| EncodeError::TooLarge)?;
+                out.push(self.tag());
+                out.push(*kind);
+                out.extend_from_slice(&len.to_le_bytes());
+                out.extend_from_slice(body);
+            }
+            Payload::Stub(stub) => {
+                out.push(self.tag());
+                out.extend_from_slice(stub);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn decode(input: &[u8]) -> Result<(Payload, &[u8]), DecodeError> {
+        let (&tag, rest) = input.split_first().ok_or(DecodeError::Malformed)?;
+        match tag {
+            Self::TAG_CRITICAL | Self::TAG_NON_CRITICAL => {
+                let (&kind, rest) = rest.split_first().ok_or(DecodeError::Malformed)?;
+                if kind == 0xFF {
+                    return Err(DecodeError::Unsupported);
+                }
+                let (len_bytes, rest) = rest
+                    .split_first_chunk::<4>()
+                    .ok_or(DecodeError::Malformed)?;
+                let len = u32::from_le_bytes(*len_bytes) as usize;
+                let (body, rest) = rest.split_at_checked(len).ok_or(DecodeError::Malformed)?;
+                let payload = if tag == Self::TAG_CRITICAL {
+                    Payload::Critical {
+                        kind,
+                        body: body.to_vec(),
+                    }
+                } else {
+                    Payload::NonCritical {
+                        kind,
+                        body: body.to_vec(),
+                    }
+                };
+                Ok((payload, rest))
+            }
+            Self::TAG_STUB => {
+                let (stub, rest) = rest
+                    .split_first_chunk::<32>()
+                    .ok_or(DecodeError::Malformed)?;
+                Ok((Payload::Stub(*stub), rest))
+            }
+            _ => Err(DecodeError::Malformed),
+        }
+    }
+}
+
 pub struct SignedAction {
     pub action: Action,
     pub signature: [u8; 64],
